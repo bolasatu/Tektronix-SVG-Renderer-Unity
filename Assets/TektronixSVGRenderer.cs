@@ -3,6 +3,25 @@ using System.Collections.Generic;
 using System.Xml;
 using System.Globalization;
 
+/*
+ * TektronixSVGRenderer
+ * --------------------
+ * This class is responsible for parsing SVG files and rendering them using a Compute Shader.
+ * It mimics the drawing style of a Tektronix vector display or oscilloscope.
+ *
+ * Key Responsibilities:
+ * 1. Parse SVG file: Extracts line segments and colors from SVG paths, lines, and rects.
+ * 2. Prepare Data: Converts the parsed data into ComputeBuffers (points, path indices, colors) for the GPU.
+ * 3. Dispatch Shader: Calculates which lines to draw based on time and dispatches the Compute Shader to render them.
+ *
+ * How it works:
+ * - The SVG is parsed into a list of 2D points (`points`).
+ * - An optimized path (`optimizedPath`) is created, which is a list of indices pointing to `points`.
+ *   This allows us to treat the drawing as a sequence of connected or disconnected lines.
+ * - These lists are sent to the GPU via `ComputeBuffer`.
+ * - In `Update()`, we calculate `currentLineIndex` to animate the drawing over time.
+ * - The Compute Shader (`Tektronix.compute`) is dispatched to draw the lines up to `currentLineIndex`.
+ */
 [RequireComponent(typeof(Camera))]
 public class TektronixSVGRenderer : MonoBehaviour
 {
@@ -84,33 +103,51 @@ public class TektronixSVGRenderer : MonoBehaviour
     // Update the Update method to use element colors when available
     private void Update()
     {
+        // 4. ANIMATION LOOP
+        // We only update if we haven't finished drawing the entire path.
         if (currentLineIndex < optimizedPath.Count - 1)
         {
+            // Calculate how many lines to advance based on drawSpeed (lines per second)
             drawTimer += Time.deltaTime * drawSpeed;
             int linesToDraw = Mathf.FloorToInt(drawTimer);
 
             if (linesToDraw > 0)
             {
+                // Advance the current line index, clamping to the total number of points in the path
                 currentLineIndex = Mathf.Min(currentLineIndex + linesToDraw, optimizedPath.Count - 1);
                 drawTimer -= linesToDraw;
 
+                // --- SEND DATA TO SHADER ---
 
-
-                // Draw all lines up to the current index
+                // Update the current line index in the shader.
+                // The shader uses this to know which lines are "active" and should be drawn brightly,
+                // and which are "old" and should fade out.
                 lineDrawingShader.SetInt("currentLineIndex", currentLineIndex);
 
-                // Ensure all colors have alpha=1.0
+                // Pass color settings to the shader.
+                // We ensure alpha is 1.0 because the shader handles intensity/fading manually.
                 Color startColorOpaque = new Color(gradientStartColor.r, gradientStartColor.g, gradientStartColor.b, 1.0f);
                 Color endColorOpaque = new Color(gradientEndColor.r, gradientEndColor.g, gradientEndColor.b, 1.0f);
                 Color solidColorOpaque = new Color(solidColor.r, solidColor.g, solidColor.b, 1.0f);
 
+                // SetVector is used to pass Color data (which is a float4) to the shader.
                 lineDrawingShader.SetVector("startColor", (Vector4)startColorOpaque);
                 lineDrawingShader.SetVector("endColor", (Vector4)endColorOpaque);
                 lineDrawingShader.SetVector("solidColor", (Vector4)solidColorOpaque);
+
+                // Pass a boolean flag (as an int) to toggle between using SVG colors or the solid/gradient override.
                 lineDrawingShader.SetInt("useElementColors", useElementColors ? 1 : 0);
 
-                // Calculate correct dispatch size
+                // --- DISPATCH SHADER ---
+
+                // Calculate how many thread groups to dispatch.
+                // The shader is defined with [numthreads(64, 1, 1)], meaning each group processes 64 threads.
+                // We need enough groups to cover all lines up to 'currentLineIndex'.
+                // Example: If currentLineIndex is 100, we need ceil(100 / 64.0) = 2 groups.
                 int dispatchSize = Mathf.Max(1, Mathf.CeilToInt(currentLineIndex / 64.0f));
+
+                // Dispatch(kernelIndex, xGroups, yGroups, zGroups)
+                // This launches the GPU threads to execute the "CSDrawLines" kernel.
                 lineDrawingShader.Dispatch(kernelHandle, dispatchSize, 1, 1);
             }
         } else
@@ -437,51 +474,72 @@ public class TektronixSVGRenderer : MonoBehaviour
 
     private void OptimizePath()
     {        
+        // 2. PATH OPTIMIZATION
+        // The SVG parsing gives us a list of disconnected line segments (start point, end point).
+        // Here we build a linear list of indices (the "path") that the shader will iterate through.
         
-        // Group points into subpaths
+        // Group points into subpaths (currently treating every 2 points as a separate line segment)
         List<List<int>> subpaths = new List<List<int>>();
         for (int i = 0; i < points.Count; i += 2)
         {
             subpaths.Add(new List<int> { i, i + 1 });
         }
 
-        // Flatten subpaths into a single optimized path with break markers
+        // Flatten subpaths into a single optimized path with break markers.
+        // The '-1' marker is crucial: it tells the shader "stop drawing here, lift the pen".
+        // This allows us to have multiple disconnected shapes in a single draw call.
         optimizedPath.Clear();
         foreach (var subpath in subpaths)
         {
             optimizedPath.AddRange(subpath);
             optimizedPath.Add(-1); // Add a break marker after each subpath
         }
-
     }
 
     private void SetupComputeShader()
     {
+        // 3. SHADER SETUP
+        // Get the handle for the kernel function "CSDrawLines" defined in the .compute file.
         kernelHandle = lineDrawingShader.FindKernel("CSDrawLines");
 
-        // Create and set the points buffer
+        // --- PREPARE COMPUTE BUFFERS ---
+        // ComputeBuffers allow us to pass large arrays of data to the GPU.
+
+        // Buffer for 2D points (x, y).
+        // sizeof(float) * 2 = 8 bytes per point.
         pointsBuffer = new ComputeBuffer(points.Count, sizeof(float) * 2);
         pointsBuffer.SetData(points);
 
-        // Create and set the path buffer
+        // Buffer for the path indices (integers).
+        // sizeof(int) = 4 bytes per index.
+        // This buffer tells the shader the order to visit the points.
         pathBuffer = new ComputeBuffer(optimizedPath.Count, sizeof(int));
         pathBuffer.SetData(optimizedPath);
 
-        // Create and set the color buffer
+        // Buffer for colors (RGBA).
+        // sizeof(float) * 4 = 16 bytes per color.
         if (pointColors.Count > 0)
         {
             colorBuffer = new ComputeBuffer(pointColors.Count, sizeof(float) * 4);
             colorBuffer.SetData(pointColors);
+            // Assign the buffer to the shader variable "pointColors"
             lineDrawingShader.SetBuffer(kernelHandle, "pointColors", colorBuffer);
         }
 
-        // Ensure the output texture is configured for random write
+        // Ensure the output texture is created and ready for the GPU to write to.
         if (!outputTexture.IsCreated())
             outputTexture.Create();
 
+        // --- ASSIGN BUFFERS TO SHADER ---
+        // Connect our C# buffers to the HLSL StructuredBuffer variables.
         lineDrawingShader.SetBuffer(kernelHandle, "points", pointsBuffer);
         lineDrawingShader.SetBuffer(kernelHandle, "path", pathBuffer);
+
+        // Assign the RenderTexture where the shader will draw the result.
+        // The shader accesses this as "RWTexture2D<float4> Result".
         lineDrawingShader.SetTexture(kernelHandle, "Result", outputTexture);
+
+        // Set other uniform parameters (single values)
         lineDrawingShader.SetInt("pointCount", points.Count);
         lineDrawingShader.SetFloat("lineWidthPixels", lineWidthPixels);
     }
