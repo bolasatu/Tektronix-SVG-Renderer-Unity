@@ -1,19 +1,40 @@
+/*
+ * Tektronix.compute
+ * -----------------
+ * This Compute Shader is responsible for drawing lines onto a texture.
+ * It is dispatched by the C# script `TektronixSVGRenderer.cs`.
+ *
+ * Concept:
+ * Instead of drawing a mesh, this shader treats each thread as a "line renderer".
+ * Each thread takes one segment of the path and rasterizes it directly into the `Result` texture.
+ *
+ * How it works:
+ * 1. Receive data: Points, path indices, and colors are read from StructuredBuffers.
+ * 2. Identify segment: The Thread ID (`id.x`) corresponds to an index in the `path` array.
+ * 3. Rasterize: The thread calculates the start and end pixels of the line and fills them in.
+ * 4. Apply intensity: It calculates brightness based on how "fresh" the line is (simulating phosphor persistence).
+ */
+
 #pragma kernel CSDrawLines
 
-// Buffers
-StructuredBuffer<float2> points; // List of all points
-StructuredBuffer<int> path; // Indices of points forming the path
-StructuredBuffer<float4> pointColors; // Colors for each point (optional)
+// --- INPUT BUFFERS ---
+// These are filled by the C# script and sent to the GPU.
+StructuredBuffer<float2> points;      // The list of all 2D vertex positions from the SVG.
+StructuredBuffer<int> path;           // An ordered list of indices into the `points` buffer.
+                                      // Determines the sequence of drawing. '-1' means "lift pen".
+StructuredBuffer<float4> pointColors; // The color associated with each point/line segment.
 
-// Parameters
-int pointCount;
-int currentLineIndex;
-float lineWidthPixels;
-float4 startColor;
-float4 endColor;
-float4 solidColor;
+// --- PARAMETERS ---
+// Uniform variables set via C#.
+int pointCount;        // Total number of points in the buffer.
+int currentLineIndex;  // The index of the line currently being "drawn" (for animation).
+float lineWidthPixels; // Desired thickness of the line.
+float4 startColor;     // (Legacy/Fallback) Color for the newest lines.
+float4 endColor;       // (Legacy/Fallback) Color for older lines.
+float4 solidColor;     // (Legacy/Fallback) Solid color override.
 
-// Output
+// --- OUTPUT ---
+// The texture that we are writing to. RWTexture2D allows Read/Write access.
 RWTexture2D<float4> Result;
 
 // Helper function for anti-aliased pixel intensity with nonlinear falloff
@@ -36,7 +57,7 @@ float GetHDRIntensity(int lineIndex, int currentIndex)
 {
     // Create a nonlinear falloff for intensity
     float distance = currentIndex - lineIndex;
-    
+
     if (distance <= 0)
         return 2.0; // Current line is brightest
     else if (distance < 15)
@@ -61,15 +82,15 @@ float2 VaryShape(float2 offset, float time, float strength)
     // Create a subtle organic variation using sin/cos
     float angle = atan2(offset.y, offset.x);
     float len = length(offset);
-    
+
     // More natural shape variation based on time and angle
     float variation = sin(angle * 3.0 + time * 0.1) * 0.2 +
                       cos(angle * 2.0 + time * 0.2) * 0.3 +
                       sin(angle * 5.0 + time * 0.05) * 0.1; // Add higher frequency detail
-    
+
     // Adjust length based on variation
     len *= 1.0 + variation * strength;
-    
+
     // Convert back to cartesian coordinates
     return float2(cos(angle) * len, sin(angle) * len);
 }
@@ -80,35 +101,46 @@ float4 GetPhosphorTransitionColor(float4 prevColor, float4 currentColor, float a
     // Apply nonlinear blending between the colors
     float blendPower = 1.5; // Controls nonlinearity of the transition
     float blendFactor = pow(t, blendPower);
-    
+
     // Phosphors decay at different rates (green persists longer than blue, red in between)
     float3 decayRates = float3(0.85, 0.92, 0.75); // RGB decay rates
     float3 agingColor = lerp(currentColor.rgb, prevColor.rgb * decayRates, saturate(age * 0.5));
-    
+
     return float4(agingColor, 1.0);
 }
 
+// The Kernel Function
+// [numthreads(64, 1, 1)] specifies that we are running 64 threads per group in the X dimension.
 [numthreads(64, 1, 1)]
 void CSDrawLines(uint3 id : SV_DispatchThreadID)
 {
+    // id.x is the global unique index of this thread.
+    // We map this 1:1 to a segment in our 'path' buffer.
     uint idx = id.x;
 
-    // Extend the range to include 10 additional points in the past
+    // 1. CULLING (Optimisation)
+    // We only draw lines that are "active".
+    // "active" means they are within the tail of the drawing head (simulating persistence).
+    // If the index is too old (idx < currentLineIndex - 100) or hasn't happened yet (idx >= currentLineIndex), we exit.
     if (idx < max(0, currentLineIndex - 100) || idx >= currentLineIndex)
         return;
 
+    // 2. RETRIEVE POINTS
+    // Get the indices for the start and end of this line segment.
     int startIndex = path[idx];
     int endIndex = path[idx + 1];
 
-    // Skip rendering if a break marker (-1) is encountered
+    // Check for break markers (-1) or invalid indices.
     if (startIndex == -1 || endIndex == -1 || startIndex >= pointCount || endIndex >= pointCount)
         return;
 
+    // Get the actual 2D coordinates for the start and end of the line.
     float2 start = points[startIndex];
     float2 end = points[endIndex];
     float2 dir = end - start;
     float len = length(dir);
 
+    // Skip extremely short lines to avoid division by zero or artifacts.
     if (len < 0.001)
         return;
 
@@ -117,10 +149,11 @@ void CSDrawLines(uint3 id : SV_DispatchThreadID)
     // Perpendicular direction for line width
     float2 perpDir = float2(-dir.y, dir.x);
 
+    // 3. COLOR CALCULATION
     float4 lineColor;
 
     float4 lineColorWhiteTint = (pointColors[endIndex] * 0.7 + float4(0.3, 0.3, 0.3, 0.0)) * startColor;
-    
+
     // If the line is within the additional 10 points in the past, set it to endColor
     if (idx < max(0, currentLineIndex - 50))
     {
@@ -135,31 +168,34 @@ void CSDrawLines(uint3 id : SV_DispatchThreadID)
 
 
 
+    // 4. INTENSITY & PERSISTENCE
+    // Make the line brighter if it's the "head" (most recent line).
     float hdrIntensity = GetHDRIntensity(idx, currentLineIndex);
     lineColor *= hdrIntensity;
     lineColor.a = 1.0;
 
+    // 5. RASTERIZATION (Drawing)
+    // We manually iterate along the length of the line to "paint" pixels into the texture.
+    // 'step' determines how fine-grained our iteration is.
     float step = min(0.4, 0.8 / max(len, 1.0));
     for (float t = 0.0; t <= 1.0; t += step)
     {
+        // Interpolate position along the line
         float2 pos = lerp(start, end, t);
 
-        // Render line with thickness
+        // Draw the width of the line by iterating perpendicular to the direction.
         for (float offset = -lineWidthPixels * 0.5; offset <= lineWidthPixels * 0.5; offset += 1.0)
         {
             float2 offsetPos = pos + perpDir * offset;
             int2 pixel = int2(offsetPos);
 
-            // Calculate pixel intensity for anti-aliasing
+            // Anti-aliasing: Calculate how much this pixel contributes based on distance from the center.
             float dist = abs(offset);
             float intensity = PixelIntensity(dist, lineWidthPixels);
 
+            // Blend with the existing color in the texture (simple accumulation/overdraw).
             float4 existingColor = Result[pixel];
             Result[pixel] = lerp(existingColor, lineColor, intensity);
         }
     }
 }
-
-
-
-
